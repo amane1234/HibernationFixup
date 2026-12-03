@@ -146,6 +146,8 @@ IOReturn HBFX::IOHibernateSystemSleep(void)
 
 IOReturn HBFX::IOHibernateSystemWake(void)
 {
+	// latestHibernateMode is reset below, remember whether the last sleep used the pmset default mode (3)
+	bool pmsetDefaultMode = (callbackHBFX->latestHibernateMode == (kIOHibernateModeOn | kIOHibernateModeSleep));
 	callbackHBFX->sleepServiceWake    = false;
 	callbackHBFX->wakeCalendarSet     = false;
 	callbackHBFX->latestHibernateMode = 0;
@@ -189,9 +191,11 @@ IOReturn HBFX::IOHibernateSystemWake(void)
 			callbackHBFX->sleepServiceWake = lowBatteryWake || deadlineReached;
 			DBGLOG("HBFX", "IOHibernateSystemWake: standby wake, deadline reached: %d, target: %lld, now: %lld",
 				   deadlineReached, callbackHBFX->standbyDeadline, static_cast<long long>(wakeTime.tv_sec));
+			// Go back to sleep soon only when this wake has to end with hibernation
 			uint32_t standby_delay = 0;
 			bool pmset_default_mode = false;
-			if (callbackHBFX->isStandbyEnabled(IOService::getPMRootDomain(), standby_delay, pmset_default_mode) && pmset_default_mode && callbackHBFX->nextSleepTimer)
+			if (callbackHBFX->sleepServiceWake && callbackHBFX->isStandbyEnabled(IOService::getPMRootDomain(), standby_delay, pmset_default_mode) &&
+				pmsetDefaultMode && callbackHBFX->nextSleepTimer)
 				callbackHBFX->nextSleepTimer->setTimeoutMS(20000);
 		}
 		else if (wakeType->isEqualTo(kIOPMRootDomainWakeTypeUser) || wakeType->isEqualTo(kIOPMRootDomainWakeTypeAlarm) ||
@@ -235,6 +239,9 @@ void HBFX::IOPMrootDomain_requestFullWake(IOPMrootDomain* that, uint32_t reason)
 	DBGLOG("HBFX", "requestFullWake called, reason = %d", reason);
 	FunctionCast(IOPMrootDomain_requestFullWake, callbackHBFX->orgIOPMrootDomain_requestFullWake)(that, reason);
 
+	// The system is going to full wake (e.g. display on): never keep forcing it back to sleep
+	if (callbackHBFX->nextSleepTimer)
+		callbackHBFX->nextSleepTimer->cancelTimeout();
 	
 	if (reason == kFullWakeReasonLocalUser || reason == fFullWakeReasonDisplayOnAndLocalUser)
 	{
@@ -497,16 +504,16 @@ IOReturn HBFX::X86PlatformPlugin_sleepPolicyHandler(void * target, IOPMSystemSle
 			(callbackHBFX->sleepPhase > kIOPMSleepPhase0 && !callbackHBFX->wakeCalendarSet));
 		if (setupHibernate && doNotOverrideWakeUpTime && !forceHibernate)
 		{
-			if (vars->standbyTimer != 0)
+			if (xnuStandbyTimer != 0)
 			{
 				DBGLOG("HBFX", "%02d.%02d.%04d %02d:%02d:%02d: Auto hibernate: %d seconds to standby, cancel hibernate",
-					   tm.tm_mday, tm.tm_mon, tm.tm_year, tm.tm_hour, tm.tm_min, tm.tm_sec, vars->standbyTimer);
+					   tm.tm_mday, tm.tm_mon, tm.tm_year, tm.tm_hour, tm.tm_min, tm.tm_sec, xnuStandbyTimer);
 				return result;
 			}
 			else
 			{
 				DBGLOG("HBFX", "%02d.%02d.%04d %02d:%02d:%02d: Auto hibernate: %d seconds to standby, enable hibernate",
-					   tm.tm_mday, tm.tm_mon, tm.tm_year, tm.tm_hour, tm.tm_min, tm.tm_sec, vars->standbyTimer);
+					   tm.tm_mday, tm.tm_mon, tm.tm_year, tm.tm_hour, tm.tm_min, tm.tm_sec, xnuStandbyTimer);
 			}
 		}
 
@@ -1064,7 +1071,7 @@ void HBFX::readConfigFromNVRAM()
 			if (strlen(ADDPR(hbfx_config).ignored_device_list) == 0) {
 				auto patch_pci_list = OSDynamicCast(OSString, reg_entry->getProperty(NVRAM_PREFIX(LILU_READ_ONLY_GUID, "hbfx-patch-pci")));
 				if (patch_pci_list != nullptr && patch_pci_list->getLength() != 0) {
-					size_t length = patch_pci_list->getLength();
+					size_t length = patch_pci_list->getLength() + 1; // strlcpy size includes the terminating NUL
 					if (length > sizeof(ADDPR(hbfx_config).ignored_device_list))
 						length = sizeof(ADDPR(hbfx_config).ignored_device_list);
 					lilu_os_strlcpy(ADDPR(hbfx_config).ignored_device_list, patch_pci_list->getCStringNoCopy(), length);
@@ -1135,7 +1142,10 @@ void HBFX::readConfigFromNVRAM()
 							if (size < 4)
 								SYSLOG("HBFX", "Real size of string hbfx-patch-pci is too small: %lld", size);
 							else {
-								lilu_os_strlcpy(ADDPR(hbfx_config).ignored_device_list, reinterpret_cast<char*>(buf), size);
+								// EFI variable data is not necessarily NUL-terminated
+								size_t length = (size < sizeof(ADDPR(hbfx_config).ignored_device_list)) ? static_cast<size_t>(size) : sizeof(ADDPR(hbfx_config).ignored_device_list) - 1;
+								memcpy(ADDPR(hbfx_config).ignored_device_list, buf, length);
+								ADDPR(hbfx_config).ignored_device_list[length] = '\0';
 								DBGLOG("HBFX", "Variable hbfx-patch-pci has been read from NVRAM, ignored device list: %s", ADDPR(hbfx_config).ignored_device_list);
 								if (strstr(ADDPR(hbfx_config).ignored_device_list, "none") != nullptr ||
 									strstr(ADDPR(hbfx_config).ignored_device_list, "false") != nullptr ||
