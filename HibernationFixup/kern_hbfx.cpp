@@ -285,6 +285,13 @@ IOReturn HBFX::IOPMrootDomain_setMaintenanceWakeCalendar(IOPMrootDomain* that, c
 		struct tm tm;
 		struct timeval tv;
 		microtime(&tv);
+		if (callbackHBFX->standbyDeadlineSet && tv.tv_sec >= callbackHBFX->standbyDeadline) {
+			// The standby deadline has already passed: an alarm in the past would never fire.
+			// Leave wakeCalendarSet false so that sleepPolicyHandler sets up hibernation.
+			DBGLOG("HBFX", "Standby deadline %lld already reached (now: %lld), do not override maintenance wake",
+				   callbackHBFX->standbyDeadline, static_cast<long long>(tv.tv_sec));
+			return FunctionCast(IOPMrootDomain_setMaintenanceWakeCalendar, callbackHBFX->orgIOPMrootDomain_setMaintenanceWakeCalendar)(that, calendar);
+		}
 		int64_t wakeDeadline = callbackHBFX->standbyDeadlineSet ? callbackHBFX->standbyDeadline : tv.tv_sec + standby_delay;
 		gmtime_r(wakeDeadline, &tm);
 		DBGLOG("HBFX", "Set maintenance wake to standby deadline: %02d.%02d.%04d %02d:%02d:%02d",
@@ -380,23 +387,27 @@ IOReturn HBFX::X86PlatformPlugin_sleepPolicyHandler(void * target, IOPMSystemSle
 		// standbyDelay may report standbydelaylow even when XNU's effective
 		// timer is standbydelayhigh. Prefer the timer XNU calculated for this
 		// sleep. It becomes available after the initial policy callback.
-		if (!callbackHBFX->standbyDeadlineSet && vars->standbyTimer != 0) {
-			callbackHBFX->standbyDeadline = callbackHBFX->standbySleepStart + vars->standbyTimer;
+		// isStandbyEnabled() picks standby delay when deep sleep is enabled and
+		// poweroff delay otherwise, so the XNU timer must be picked the same way.
+		bool deepSleepEnabled = OSDynamicCast(OSBoolean, IOService::getPMRootDomain()->getProperty(kIOPMDeepSleepEnabledKey)) == kOSBooleanTrue;
+		uint32_t xnuStandbyTimer = deepSleepEnabled ? vars->standbyTimer : vars->poweroffTimer;
+		if (!callbackHBFX->standbyDeadlineSet && xnuStandbyTimer != 0) {
+			callbackHBFX->standbyDeadline = callbackHBFX->standbySleepStart + xnuStandbyTimer;
 			callbackHBFX->standbyDeadlineSet = true;
 			callbackHBFX->wakeCalendarSet = false;
-			DBGLOG("HBFX", "Standby deadline set to %lld (%u seconds from XNU standbyTimer)",
-				   callbackHBFX->standbyDeadline, vars->standbyTimer);
+			DBGLOG("HBFX", "Standby deadline set to %lld (%u seconds from XNU %s)",
+				   callbackHBFX->standbyDeadline, xnuStandbyTimer, deepSleepEnabled ? "standbyTimer" : "poweroffTimer");
 		} else if (!callbackHBFX->standbyDeadlineSet && standby_delay == 0) {
 			callbackHBFX->standbyDeadline = callbackHBFX->standbySleepStart;
 			callbackHBFX->standbyDeadlineSet = true;
 			callbackHBFX->wakeCalendarSet = false;
 			DBGLOG("HBFX", "Standby deadline set to sleep start because standby delay is zero");
 		} else if (!callbackHBFX->standbyDeadlineSet && vars->sleepPhase >= kIOPMSleepPhase2) {
-			callbackHBFX->standbyDeadline = callbackHBFX->standbySleepStart + callbackHBFX->latestStandbyDelay;
+			callbackHBFX->standbyDeadline = callbackHBFX->standbySleepStart + standby_delay;
 			callbackHBFX->standbyDeadlineSet = true;
 			callbackHBFX->wakeCalendarSet = false;
-			DBGLOG("HBFX", "Standby deadline set to %lld (%u seconds fallback; XNU standbyTimer unavailable)",
-				   callbackHBFX->standbyDeadline, callbackHBFX->latestStandbyDelay);
+			DBGLOG("HBFX", "Standby deadline set to %lld (%u seconds fallback; XNU timer unavailable)",
+				   callbackHBFX->standbyDeadline, standby_delay);
 		}
 
 		IOPMPowerSource *power_source = callbackHBFX->getPowerSource();
@@ -465,12 +476,6 @@ IOReturn HBFX::X86PlatformPlugin_sleepPolicyHandler(void * target, IOPMSystemSle
 			break;
 		}
 
-		if (callbackHBFX->sleepPhase > kIOPMSleepPhase0)
-		{
-			if (standby_delay != 0 && !forceHibernate && !callbackHBFX->wakeCalendarSet && !callbackHBFX->sleepServiceWake)
-				callbackHBFX->explicitlyCallSetMaintenanceWakeCalendar();
-		}
-
 		struct timeval current_time;
 		microtime(&current_time);
 #ifdef DEBUG
@@ -478,9 +483,18 @@ IOReturn HBFX::X86PlatformPlugin_sleepPolicyHandler(void * target, IOPMSystemSle
 		gmtime_r(current_time.tv_sec, &tm);
 #endif
 		bool standbyDeadlineReached = callbackHBFX->standbyDeadlineSet && current_time.tv_sec >= callbackHBFX->standbyDeadline;
+
+		if (callbackHBFX->sleepPhase > kIOPMSleepPhase0)
+		{
+			if (standby_delay != 0 && !forceHibernate && !standbyDeadlineReached && !callbackHBFX->wakeCalendarSet && !callbackHBFX->sleepServiceWake)
+				callbackHBFX->explicitlyCallSetMaintenanceWakeCalendar();
+		}
+
 		bool doNotOverrideWakeUpTime = (ADDPR(hbfx_config).autoHibernateMode & Configuration::DoNotOverrideWakeUpTime);
-		bool setupHibernate = (forceHibernate || callbackHBFX->sleepServiceWake || standby_delay == 0 ||
-			(standbyDeadlineReached && !callbackHBFX->wakeCalendarSet));
+		// Hibernate when the standby deadline is reached, or when no maintenance wake
+		// could be scheduled (otherwise the system would never wake up to hibernate).
+		bool setupHibernate = (forceHibernate || callbackHBFX->sleepServiceWake || standby_delay == 0 || standbyDeadlineReached ||
+			(callbackHBFX->sleepPhase > kIOPMSleepPhase0 && !callbackHBFX->wakeCalendarSet));
 		if (setupHibernate && doNotOverrideWakeUpTime && !forceHibernate)
 		{
 			if (vars->standbyTimer != 0)
