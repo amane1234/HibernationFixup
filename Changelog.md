@@ -2,6 +2,7 @@ HibernationFixup Changelog
 ============================
 #### v1.5.4
 - - Added constants for macOS 26 support
+- Fixed kernel panic on sleep when `IOPMrootDomain::setMaintenanceWakeCalendar` could not be routed (e.g. on macOS 26), a function that cannot be routed does not disable the other ones anymore
 
 #### v1.5.3
 - patchPCIfamily: make sure it is enabled by default only on macOS Sierra 10.12.1 or later. Automatically disable it if runnning an older macOS version. The user can always disable this patch (if not needed) by using `-hbfx-disable-patch-pci` boot-arg or `hbfx-disable-patch-pci` NVRAM entry.

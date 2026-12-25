@@ -274,6 +274,16 @@ void HBFX::IOPMrootDomain_requestFullWake(IOPMrootDomain* that, uint32_t reason)
 
 IOReturn HBFX::IOPMrootDomain_setMaintenanceWakeCalendar(IOPMrootDomain* that, const IOPMCalendarStruct* calendar)
 {
+	// explicitlyCallSetMaintenanceWakeCalendar() calls this function even when it is not routed
+	if (!callbackHBFX->orgIOPMrootDomain_setMaintenanceWakeCalendar) {
+		SYSLOG("HBFX", "setMaintenanceWakeCalendar is not available");
+		return kIOReturnUnsupported;
+	}
+
+	// The original function allows this
+	if (!calendar)
+		return FunctionCast(IOPMrootDomain_setMaintenanceWakeCalendar, callbackHBFX->orgIOPMrootDomain_setMaintenanceWakeCalendar)(that, calendar);
+
 	DBGLOG("HBFX", "Calendar time %02d.%02d.%04d %02d:%02d:%02d, selector: %d", calendar->day, calendar->month, calendar->year,
 		   calendar->hour, calendar->minute, calendar->second, calendar->selector);
 
@@ -737,11 +747,23 @@ void HBFX::processKernel(KernelPatcher &patcher)
 				{"__ZN14IOPMrootDomain26setMaintenanceWakeCalendarEPK18IOPMCalendarStruct", IOPMrootDomain_setMaintenanceWakeCalendar, orgIOPMrootDomain_setMaintenanceWakeCalendar}
 			};
 			size_t size = arrsize(requests) - (doNotOverrideWakeUpTime ? 1 : 0);
-			if (!patcher.routeMultipleLong(KernelPatcher::KernelID, requests, size)) {
+			// Route as many functions as possible: a function that cannot be routed must not disable the ones following it
+			if (!patcher.routeMultipleLong(KernelPatcher::KernelID, requests, size, 0, 0, true, true)) {
 				SYSLOG("HBFX", "patcher.routeMultiple for at least one of specified symbols is failed with error %d", patcher.getError());
 				patcher.clearError();
 			}
-			else if (!nextSleepTimer) {
+
+			// explicitlyCallSetMaintenanceWakeCalendar() needs the original function on every sleep, even when it is not routed
+			if (!doNotOverrideWakeUpTime && !orgIOPMrootDomain_setMaintenanceWakeCalendar) {
+				orgIOPMrootDomain_setMaintenanceWakeCalendar = patcher.solveSymbol(KernelPatcher::KernelID, "__ZN14IOPMrootDomain26setMaintenanceWakeCalendarEPK18IOPMCalendarStruct");
+				if (!orgIOPMrootDomain_setMaintenanceWakeCalendar) {
+					SYSLOG("HBFX", "failed to resolve setMaintenanceWakeCalendar %d", patcher.getError());
+					patcher.clearError();
+				}
+			}
+
+			// This timer keeps putting the system to sleep, do not use it without the functions that stop it
+			if (orgIOPMrootDomain_requestFullWake && orgIOHibernateSystemWake && !nextSleepTimer) {
 				if (!workLoop)
 					workLoop = IOWorkLoop::workLoop();
 					
