@@ -69,6 +69,29 @@ void HBFX::deinit()
 
 //==============================================================================
 
+void HBFX::storeHibernateVariable(const char *key)
+{
+	OSData *value = OSDynamicCast(OSData, IOService::getPMRootDomain()->getProperty(key));
+	if (!value)
+		return;
+
+	// A variable left from an earlier hibernation (macOS never removes IOHibernateSMCVariables, and removes
+	// IOHibernateRTCVariables only after a wake) has another encryption key, the image could not be read with it.
+	if (nvstorage.exists(key))
+	{
+		OSData *stored = nvstorage.read(key, NVStorage::OptRaw);
+		bool upToDate = stored && stored->isEqualTo(value);
+		OSSafeReleaseNULL(stored);
+		if (upToDate)
+			return;
+	}
+
+	if (!nvstorage.write(key, value, NVStorage::OptRaw))
+		SYSLOG("HBFX", "%s can't be written to NVRAM.", key);
+}
+
+//==============================================================================
+
 IOReturn HBFX::IOHibernateSystemSleep(void)
 {
 	IOReturn result = FunctionCast(IOHibernateSystemSleep, callbackHBFX->orgIOHibernateSystemSleep)();
@@ -92,19 +115,8 @@ IOReturn HBFX::IOHibernateSystemSleep(void)
 			if (!callbackHBFX->initializeNVStorage())
 				return result;
 			
-			OSData *rtc = OSDynamicCast(OSData, IOService::getPMRootDomain()->getProperty(kIOHibernateRTCVariablesKey));
-			if (rtc && !callbackHBFX->nvstorage.exists(kIOHibernateRTCVariablesKey))
-			{
-				if (!callbackHBFX->nvstorage.write(kIOHibernateRTCVariablesKey, rtc, NVStorage::OptRaw))
-					SYSLOG("HBFX", "IOHibernateRTCVariablesKey can't be written to NVRAM.");
-			}
-			
-			OSData *smc = OSDynamicCast(OSData, IOService::getPMRootDomain()->getProperty(kIOHibernateSMCVariablesKey));
-			if (smc && !callbackHBFX->nvstorage.exists(kIOHibernateSMCVariablesKey))
-			{
-				if (!callbackHBFX->nvstorage.write(kIOHibernateSMCVariablesKey, smc, NVStorage::OptRaw))
-					SYSLOG("HBFX", "IOHibernateSMCVariablesKey can't be written to NVRAM.");
-			}
+			callbackHBFX->storeHibernateVariable(kIOHibernateRTCVariablesKey);
+			callbackHBFX->storeHibernateVariable(kIOHibernateSMCVariablesKey);
 		}
 
 		if (ADDPR(hbfx_config).dumpNvram && callbackHBFX->initializeNVStorage())
@@ -195,8 +207,10 @@ IOReturn HBFX::IOHibernateSystemWake(void)
 			uint32_t standby_delay = 0;
 			bool pmset_default_mode = false;
 			if (callbackHBFX->sleepServiceWake && callbackHBFX->isStandbyEnabled(IOService::getPMRootDomain(), standby_delay, pmset_default_mode) &&
-				pmsetDefaultMode && callbackHBFX->nextSleepTimer)
+				pmsetDefaultMode && callbackHBFX->nextSleepTimer) {
+				callbackHBFX->capacitySleepRequested = false;
 				callbackHBFX->nextSleepTimer->setTimeoutMS(20000);
+			}
 		}
 		else if (wakeType->isEqualTo(kIOPMRootDomainWakeTypeUser) || wakeType->isEqualTo(kIOPMRootDomainWakeTypeAlarm) ||
 				wakeType->isEqualTo(kIOPMRootDomainWakeTypeHIDActivity) || wakeType->isEqualTo(kIOPMRootDomainWakeTypeNotification)) {
@@ -378,7 +392,8 @@ IOReturn HBFX::X86PlatformPlugin_sleepPolicyHandler(void * target, IOPMSystemSle
 			   hasLowDelay, hasHighDelay, callbackHBFX->latestStandbyDelay);
 	}
 	callbackHBFX->sleepPhase          = vars->sleepPhase;
-	if (vars->sleepPhase == kIOPMSleepPhase0)
+	// Phase 0 is only a query of the sleep type. It is not always there, but the values are needed in phase 2.
+	if (vars->sleepPhase == kIOPMSleepPhase0 || callbackHBFX->sleepType == kIOPMSleepTypeInvalid)
 	{
 		callbackHBFX->sleepFactors = vars->sleepFactors;
 		callbackHBFX->sleepReason  = vars->sleepReason;
@@ -386,8 +401,19 @@ IOReturn HBFX::X86PlatformPlugin_sleepPolicyHandler(void * target, IOPMSystemSle
 		callbackHBFX->sleepFlags   = params->sleepFlags;
 	}
 	
-	if (callbackHBFX->nextSleepTimer)
+	// Phase 0 does not mean that the system goes to sleep, e.g. powerd and pmset may ask for the sleep type any time
+	if (callbackHBFX->nextSleepTimer && vars->sleepPhase != kIOPMSleepPhase0)
 		callbackHBFX->nextSleepTimer->cancelTimeout();
+
+	// This is a new sleep after a full wake, and not a return to sleep from a dark wake: XNU restarts the standby timer
+	// under the same condition. The wake hooks are not enough, a sleep may be cancelled before the system has slept.
+	if (vars->sleepPhase == kIOPMSleepPhase1 && (vars->highestCapability & kIOPMSystemCapabilityGraphics))
+	{
+		callbackHBFX->standbyDeadline = 0;
+		callbackHBFX->standbyDeadlineSet = false;
+		callbackHBFX->standbySleepStart = 0;
+		callbackHBFX->standbySleepStartSet = false;
+	}
 
 	uint32_t standby_delay = 0;
 	bool pmset_default_mode = false;
@@ -395,7 +421,10 @@ IOReturn HBFX::X86PlatformPlugin_sleepPolicyHandler(void * target, IOPMSystemSle
 	while (callbackHBFX->isStandbyEnabled(IOService::getPMRootDomain(), standby_delay, pmset_default_mode) && pmset_default_mode &&
 		   (params->sleepType == kIOPMSleepTypeDeepIdle || params->sleepType == kIOPMSleepTypeStandby || params->sleepType == kIOPMSleepTypeNormalSleep))
 	{
-		if (!callbackHBFX->standbySleepStartSet) {
+		// The standby delay is counted from the beginning of sleep. Do not take a query of the sleep type (phase 0) for it,
+		// otherwise the time when the system was awake counts too, and it hibernates right away instead of sleeping.
+		bool goingToSleep = vars->sleepPhase != kIOPMSleepPhase0;
+		if (goingToSleep && !callbackHBFX->standbySleepStartSet) {
 			struct timeval sleepStart;
 			microtime(&sleepStart);
 			callbackHBFX->standbySleepStart = sleepStart.tv_sec;
@@ -408,13 +437,13 @@ IOReturn HBFX::X86PlatformPlugin_sleepPolicyHandler(void * target, IOPMSystemSle
 		// poweroff delay otherwise, so the XNU timer must be picked the same way.
 		bool deepSleepEnabled = OSDynamicCast(OSBoolean, IOService::getPMRootDomain()->getProperty(kIOPMDeepSleepEnabledKey)) == kOSBooleanTrue;
 		uint32_t xnuStandbyTimer = deepSleepEnabled ? vars->standbyTimer : vars->poweroffTimer;
-		if (!callbackHBFX->standbyDeadlineSet && xnuStandbyTimer != 0) {
+		if (goingToSleep && !callbackHBFX->standbyDeadlineSet && xnuStandbyTimer != 0) {
 			callbackHBFX->standbyDeadline = callbackHBFX->standbySleepStart + xnuStandbyTimer;
 			callbackHBFX->standbyDeadlineSet = true;
 			callbackHBFX->wakeCalendarSet = false;
 			DBGLOG("HBFX", "Standby deadline set to %lld (%u seconds from XNU %s)",
 				   callbackHBFX->standbyDeadline, xnuStandbyTimer, deepSleepEnabled ? "standbyTimer" : "poweroffTimer");
-		} else if (!callbackHBFX->standbyDeadlineSet && standby_delay == 0) {
+		} else if (goingToSleep && !callbackHBFX->standbyDeadlineSet && standby_delay == 0) {
 			callbackHBFX->standbyDeadline = callbackHBFX->standbySleepStart;
 			callbackHBFX->standbyDeadlineSet = true;
 			callbackHBFX->wakeCalendarSet = false;
@@ -589,19 +618,19 @@ int HBFX::packA(char *inbuf, uint32_t length, uint32_t buflen)
 			callbackHBFX->ml_set_interrupts_enabled(TRUE);
 		if (callbackHBFX->ml_get_interrupts_enabled())
 		{
-			int counter = 10;
-			const bool preemption_enabled = callbackHBFX->preemption_enabled();
-			while (!callbackHBFX->preemption_enabled() && --counter >= 0)
+			// Preemption may be disabled several times, and it is not allowed to sleep until all of them are undone
+			int preemption_level = 0;
+			while (!callbackHBFX->preemption_enabled() && preemption_level < 10)
 			{
 				callbackHBFX->enable_preemption();
-				IOSleep(1);
+				preemption_level++;
 			}
 
 			if (callbackHBFX->preemption_enabled() && callbackHBFX->initializeNVStorage())
 			{
 				unsigned int pi_size = bufpos ? bufpos : length;
 				const unsigned int max_size = 768;
-				counter = 0;
+				int counter = 0;
 				while (pi_size > 0)
 				{
 					unsigned int part_size = (pi_size > max_size) ? max_size : pi_size;
@@ -615,7 +644,7 @@ int HBFX::packA(char *inbuf, uint32_t length, uint32_t buflen)
 				callbackHBFX->sync(kernproc, nullptr, nullptr);
 			}
 
-			if (!preemption_enabled)
+			while (preemption_level-- > 0)
 				callbackHBFX->disable_preemption();
 			if (!interrupts_enabled)
 				callbackHBFX->ml_set_interrupts_enabled(FALSE);
@@ -809,6 +838,15 @@ void HBFX::processKernel(KernelPatcher &patcher)
 		}
 
 		if (nvram_patches_required) {
+
+			// Copying the RTC variables to NVRAM does not depend on auto hibernation, where this function is routed as well
+			if (!orgIOHibernateSystemSleep) {
+				KernelPatcher::RouteRequest request {getKernelVersion() >= KernelVersion::Sequoia ? "__Z22IOHibernateSystemSleepv" : "_IOHibernateSystemSleep",
+					IOHibernateSystemSleep, orgIOHibernateSystemSleep};
+				if (!patcher.routeMultipleLong(KernelPatcher::KernelID, &request, 1))
+					SYSLOG("HBFX", "patcher.routeMultipleLong for %s is failed with error %d", request.symbol, patcher.getError());
+				patcher.clearError();
+			}
 
 			ml_at_interrupt_context = reinterpret_cast<t_ml_at_interrupt_context>(patcher.solveSymbol(KernelPatcher::KernelID, "_ml_at_interrupt_context"));
 			if (!ml_at_interrupt_context)
@@ -1070,6 +1108,41 @@ bool HBFX::initializeNVStorage()
 
 //==============================================================================
 
+// IODTNVRAM knows only the types of Apple variables, any other variable is OSData
+static bool getNVRAMBoolean(IORegistryEntry *entry, const char *key)
+{
+	auto property = entry->getProperty(key);
+	if (auto boolean = OSDynamicCast(OSBoolean, property))
+		return boolean->isTrue();
+	auto data = OSDynamicCast(OSData, property);
+	return data && data->getLength() == sizeof(bool) && *static_cast<const uint8_t *>(data->getBytesNoCopy()) != 0;
+}
+
+static bool getNVRAMString(IORegistryEntry *entry, const char *key, char *value, size_t size)
+{
+	const void *bytes = nullptr;
+	size_t length = 0;
+	auto property = entry->getProperty(key);
+	if (auto string = OSDynamicCast(OSString, property)) {
+		bytes = string->getCStringNoCopy();
+		length = string->getLength();
+	} else if (auto data = OSDynamicCast(OSData, property)) {
+		// This is not necessarily NUL-terminated
+		bytes = data->getBytesNoCopy();
+		length = data->getLength();
+	}
+
+	if (!bytes || length == 0)
+		return false;
+	if (length >= size)
+		length = size - 1;
+	memcpy(value, bytes, length);
+	value[length] = '\0';
+	return value[0] != '\0';
+}
+
+//==============================================================================
+
 void HBFX::readConfigFromNVRAM()
 {
 	emulatedNVRAM = false;
@@ -1083,20 +1156,15 @@ void HBFX::readConfigFromNVRAM()
 		emulatedNVRAM      = (reg_variable != nullptr && reg_variable->isEqualTo("Yes", 3));
 		DBGLOG("HBFX", "EmuVariableUefiPresent is %s", (emulatedNVRAM ? "detected" : "not detected"));
 		if (!ADDPR(hbfx_config).dumpNvram) {
-			auto dump_nvram = OSDynamicCast(OSBoolean, reg_entry->getProperty(NVRAM_PREFIX(LILU_READ_ONLY_GUID, "hbfx-dump-nvram")));
-			if (dump_nvram != nullptr && dump_nvram->isTrue()) {
+			if (getNVRAMBoolean(reg_entry, NVRAM_PREFIX(LILU_READ_ONLY_GUID, "hbfx-dump-nvram"))) {
 				ADDPR(hbfx_config).dumpNvram = true;
 				DBGLOG("HBFX", "Variable hbfx-dump-nvram has been read from NVRAM, value: %d", ADDPR(hbfx_config).dumpNvram);
 			}
 		}
 		if (ADDPR(hbfx_config).patchPCIFamily) {
 			if (strlen(ADDPR(hbfx_config).ignored_device_list) == 0) {
-				auto patch_pci_list = OSDynamicCast(OSString, reg_entry->getProperty(NVRAM_PREFIX(LILU_READ_ONLY_GUID, "hbfx-patch-pci")));
-				if (patch_pci_list != nullptr && patch_pci_list->getLength() != 0) {
-					size_t length = patch_pci_list->getLength() + 1; // strlcpy size includes the terminating NUL
-					if (length > sizeof(ADDPR(hbfx_config).ignored_device_list))
-						length = sizeof(ADDPR(hbfx_config).ignored_device_list);
-					lilu_os_strlcpy(ADDPR(hbfx_config).ignored_device_list, patch_pci_list->getCStringNoCopy(), length);
+				if (getNVRAMString(reg_entry, NVRAM_PREFIX(LILU_READ_ONLY_GUID, "hbfx-patch-pci"),
+								   ADDPR(hbfx_config).ignored_device_list, sizeof(ADDPR(hbfx_config).ignored_device_list))) {
 					DBGLOG("HBFX", "Variable hbfx-patch-pci has been read from NVRAM, ignored device list: %s", ADDPR(hbfx_config).ignored_device_list);
 					if (strstr(ADDPR(hbfx_config).ignored_device_list, "none") != nullptr ||
 						strstr(ADDPR(hbfx_config).ignored_device_list, "false") != nullptr ||
@@ -1107,8 +1175,7 @@ void HBFX::readConfigFromNVRAM()
 					}
 				}
 			}
-			auto disable_patch_pci = OSDynamicCast(OSBoolean, reg_entry->getProperty(NVRAM_PREFIX(LILU_READ_ONLY_GUID, "hbfx-disable-patch-pci")));
-			if (disable_patch_pci != nullptr && disable_patch_pci->isTrue()) {
+			if (getNVRAMBoolean(reg_entry, NVRAM_PREFIX(LILU_READ_ONLY_GUID, "hbfx-disable-patch-pci"))) {
 				ADDPR(hbfx_config).patchPCIFamily = false;
 				DBGLOG("HBFX", "Variable hbfx-disable-patch-pci has been read from NVRAM, turn off PCIFamily patching");
 			}
@@ -1337,9 +1404,17 @@ void HBFX::checkCapacity()
 		}
 		
 		if (forceSleep && callbackHBFX->nextSleepTimer) {
+			callbackHBFX->capacitySleepRequested = true;
 			IOReturn result = callbackHBFX->nextSleepTimer->setTimeoutMS(2000);
 			if (result != kIOReturnSuccess)
 				SYSLOG("HBFX", "Failed to set timeout, error code: 0x%x", result);
 		}
+	}
+
+	// The timer repeats until the system sleeps, stop it when there is no reason anymore, e.g. the charger is connected
+	if (!forceSleep && callbackHBFX->capacitySleepRequested) {
+		callbackHBFX->capacitySleepRequested = false;
+		if (callbackHBFX->nextSleepTimer)
+			callbackHBFX->nextSleepTimer->cancelTimeout();
 	}
 }

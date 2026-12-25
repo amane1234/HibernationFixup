@@ -63,6 +63,9 @@ private:
 	
 	void checkCapacity();
 	
+	// copy a variable of IOPMrootDomain to NVRAM
+	void storeHibernateVariable(const char *key);
+	
 	/**
 	 *  Hooked methods / callbacks
 	 */
@@ -138,6 +141,7 @@ private:
 	bool        standbyDeadlineSet {false};
 	int64_t     standbySleepStart {0};
 	bool        standbySleepStartSet {false};
+	bool        capacitySleepRequested {false};
 	
 	/**
 	 *  Current progress mask

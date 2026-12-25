@@ -3,6 +3,13 @@ HibernationFixup Changelog
 #### v1.5.4
 - - Added constants for macOS 26 support
 - Fixed kernel panic on sleep when `IOPMrootDomain::setMaintenanceWakeCalendar` could not be routed (e.g. on macOS 26), a function that cannot be routed does not disable the other ones anymore
+- Fixed hibernation right away instead of sleep, because the standby delay included the time when the system was awake
+- Fixed copying of RTC variables to NVRAM, which worked only with `hbfx-ahbm` since 1.4.7
+- Fixed resume with the encryption key of an earlier hibernation left in NVRAM
+- Fixed `hbfx-dump-nvram`, `hbfx-disable-patch-pci` and `hbfx-patch-pci` options stored in NVRAM being ignored
+- Fixed invalid sleep type when macOS did not ask for it before going to sleep
+- Fixed forced sleep at low battery level continuing after the charger is connected
+- Fixed preemption level after saving the panic log to NVRAM
 
 #### v1.5.3
 - patchPCIfamily: make sure it is enabled by default only on macOS Sierra 10.12.1 or later. Automatically disable it if runnning an older macOS version. The user can always disable this patch (if not needed) by using `-hbfx-disable-patch-pci` boot-arg or `hbfx-disable-patch-pci` NVRAM entry.
