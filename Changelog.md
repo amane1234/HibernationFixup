@@ -10,6 +10,9 @@ HibernationFixup Changelog
 - Fixed invalid sleep type when macOS did not ask for it before going to sleep
 - Fixed forced sleep at low battery level continuing after the charger is connected
 - Fixed preemption level after saving the panic log to NVRAM
+- Fixed detection of a wake that has to end with hibernation, the clock is not updated yet when it was checked
+- Fixed wake alarm in the past when hibernation is not allowed at the end of the standby delay, e.g. with the charger connected
+- Fixed hibernation right away instead of sleep after a low battery wake followed by a full wake
 
 #### v1.5.3
 - patchPCIfamily: make sure it is enabled by default only on macOS Sierra 10.12.1 or later. Automatically disable it if runnning an older macOS version. The user can always disable this patch (if not needed) by using `-hbfx-disable-patch-pci` boot-arg or `hbfx-disable-patch-pci` NVRAM entry.

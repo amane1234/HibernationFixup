@@ -63,6 +63,20 @@ private:
 	
 	void checkCapacity();
 	
+	// why nextSleepTimer is running
+	enum class SleepRequest {
+		None,
+		StandbyWake,
+		LowBatteryWake,
+		Capacity
+	};
+	
+	// put the system to sleep after a timeout
+	void requestSleep(SleepRequest request, uint32_t timeoutMs);
+	
+	// check whether a dark wake has to end with hibernation
+	bool hibernateAfterStandbyWake();
+	
 	// copy a variable of IOPMrootDomain to NVRAM
 	void storeHibernateVariable(const char *key);
 	
@@ -141,7 +155,7 @@ private:
 	bool        standbyDeadlineSet {false};
 	int64_t     standbySleepStart {0};
 	bool        standbySleepStartSet {false};
-	bool        capacitySleepRequested {false};
+	SleepRequest sleepRequest {SleepRequest::None};
 	
 	/**
 	 *  Current progress mask

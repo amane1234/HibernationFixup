@@ -197,20 +197,16 @@ IOReturn HBFX::IOHibernateSystemWake(void)
 			wakeType->isEqualTo(kIOPMRootDomainWakeTypeMaintenance) || wakeType->isEqualTo(kIOPMRootDomainWakeTypeSleepService);
 		if (lowBatteryWake || standbyWake)
 		{
-			struct timeval wakeTime;
-			microtime(&wakeTime);
-			bool deadlineReached = callbackHBFX->standbyDeadlineSet && wakeTime.tv_sec >= callbackHBFX->standbyDeadline;
-			callbackHBFX->sleepServiceWake = lowBatteryWake || deadlineReached;
-			DBGLOG("HBFX", "IOHibernateSystemWake: standby wake, deadline reached: %d, target: %lld, now: %lld",
-				   deadlineReached, callbackHBFX->standbyDeadline, static_cast<long long>(wakeTime.tv_sec));
+			// The calendar does not tick during sleep, and XNU updates it only after this function. So it is not possible to
+			// find out here whether the standby deadline is reached, the timer does it.
+			callbackHBFX->sleepServiceWake = lowBatteryWake;
+			DBGLOG("HBFX", "IOHibernateSystemWake: standby wake, low battery: %d, deadline: %lld", lowBatteryWake, callbackHBFX->standbyDeadline);
 			// Go back to sleep soon only when this wake has to end with hibernation
 			uint32_t standby_delay = 0;
 			bool pmset_default_mode = false;
-			if (callbackHBFX->sleepServiceWake && callbackHBFX->isStandbyEnabled(IOService::getPMRootDomain(), standby_delay, pmset_default_mode) &&
-				pmsetDefaultMode && callbackHBFX->nextSleepTimer) {
-				callbackHBFX->capacitySleepRequested = false;
-				callbackHBFX->nextSleepTimer->setTimeoutMS(20000);
-			}
+			if ((lowBatteryWake || callbackHBFX->standbyDeadlineSet) && pmsetDefaultMode &&
+				callbackHBFX->isStandbyEnabled(IOService::getPMRootDomain(), standby_delay, pmset_default_mode))
+				callbackHBFX->requestSleep(lowBatteryWake ? SleepRequest::LowBatteryWake : SleepRequest::StandbyWake, 20000);
 		}
 		else if (wakeType->isEqualTo(kIOPMRootDomainWakeTypeUser) || wakeType->isEqualTo(kIOPMRootDomainWakeTypeAlarm) ||
 				wakeType->isEqualTo(kIOPMRootDomainWakeTypeHIDActivity) || wakeType->isEqualTo(kIOPMRootDomainWakeTypeNotification)) {
@@ -413,6 +409,8 @@ IOReturn HBFX::X86PlatformPlugin_sleepPolicyHandler(void * target, IOPMSystemSle
 		callbackHBFX->standbyDeadlineSet = false;
 		callbackHBFX->standbySleepStart = 0;
 		callbackHBFX->standbySleepStartSet = false;
+		// The reason of an earlier dark wake does not matter anymore
+		callbackHBFX->sleepServiceWake = false;
 	}
 
 	uint32_t standby_delay = 0;
@@ -799,6 +797,13 @@ void HBFX::processKernel(KernelPatcher &patcher)
 				if (workLoop) {
 					nextSleepTimer = IOTimerEventSource::timerEventSource(workLoop,
 					[](OSObject *owner, IOTimerEventSource *sender) {
+						if (callbackHBFX->sleepRequest == SleepRequest::StandbyWake && !callbackHBFX->hibernateAfterStandbyWake())
+						{
+							DBGLOG("HBFX", "There is no need to hibernate after this wake");
+							callbackHBFX->sleepRequest = SleepRequest::None;
+							return;
+						}
+
 						IOReturn result = KERN_SUCCESS;
 						if (callbackHBFX->checkSystemSleepEnabled == nullptr || callbackHBFX->checkSystemSleepEnabled(IOService::getPMRootDomain()))
 						{
@@ -1369,10 +1374,47 @@ IOReturn HBFX::explicitlyCallSetMaintenanceWakeCalendar()
 	struct tm tm;
 	struct timeval tv;
 	microtime(&tv);
+
+	// This happens when it is not allowed to hibernate at the moment, e.g. the charger is connected. An alarm in the past
+	// is of no use, so try again after another standby delay.
+	if (standbyDeadlineSet && tv.tv_sec >= standbyDeadline) {
+		uint32_t standby_delay = 0;
+		bool pmset_default_mode = false;
+		isStandbyEnabled(IOService::getPMRootDomain(), standby_delay, pmset_default_mode);
+		standbySleepStart = tv.tv_sec;
+		standbyDeadline = tv.tv_sec + standby_delay;
+		DBGLOG("HBFX", "Standby deadline is reached, but hibernation is not allowed now. Postpone it to %lld", standbyDeadline);
+	}
+
 	gmtime_r(tv.tv_sec, &tm);
 	IOPMCalendarStruct calendar {(UInt32)tm.tm_year, (UInt8)tm.tm_mon, (UInt8)tm.tm_mday, (UInt8)tm.tm_hour, (UInt8)tm.tm_min, (UInt8)tm.tm_sec, (UInt8)kPMCalendarTypeMaintenance};
 	DBGLOG("HBFX", "call setMaintenanceWakeCalendar explicitly");
 	return IOPMrootDomain_setMaintenanceWakeCalendar(IOService::getPMRootDomain(), &calendar);
+}
+
+//==============================================================================
+
+void HBFX::requestSleep(SleepRequest request, uint32_t timeoutMs)
+{
+	if (!nextSleepTimer)
+		return;
+
+	sleepRequest = request;
+	IOReturn result = nextSleepTimer->setTimeoutMS(timeoutMs);
+	if (result != kIOReturnSuccess)
+		SYSLOG("HBFX", "Failed to set timeout, error code: 0x%x", result);
+}
+
+//==============================================================================
+
+bool HBFX::hibernateAfterStandbyWake()
+{
+	struct timeval tv;
+	microtime(&tv);
+	bool userIsActive = OSDynamicCast(OSBoolean, IOService::getPMRootDomain()->getProperty(kIOPMUserIsActiveKey)) == kOSBooleanTrue;
+	DBGLOG("HBFX", "Standby wake: deadline set: %d, target: %lld, now: %lld, user is active: %d",
+		   standbyDeadlineSet, standbyDeadline, static_cast<long long>(tv.tv_sec), userIsActive);
+	return standbyDeadlineSet && tv.tv_sec >= standbyDeadline && !userIsActive;
 }
 
 //==============================================================================
@@ -1403,17 +1445,13 @@ void HBFX::checkCapacity()
 			forceSleep = true;
 		}
 		
-		if (forceSleep && callbackHBFX->nextSleepTimer) {
-			callbackHBFX->capacitySleepRequested = true;
-			IOReturn result = callbackHBFX->nextSleepTimer->setTimeoutMS(2000);
-			if (result != kIOReturnSuccess)
-				SYSLOG("HBFX", "Failed to set timeout, error code: 0x%x", result);
-		}
+		if (forceSleep)
+			callbackHBFX->requestSleep(SleepRequest::Capacity, 2000);
 	}
 
 	// The timer repeats until the system sleeps, stop it when there is no reason anymore, e.g. the charger is connected
-	if (!forceSleep && callbackHBFX->capacitySleepRequested) {
-		callbackHBFX->capacitySleepRequested = false;
+	if (!forceSleep && callbackHBFX->sleepRequest == SleepRequest::Capacity) {
+		callbackHBFX->sleepRequest = SleepRequest::None;
 		if (callbackHBFX->nextSleepTimer)
 			callbackHBFX->nextSleepTimer->cancelTimeout();
 	}
